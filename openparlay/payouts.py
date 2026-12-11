@@ -25,6 +25,10 @@ class PayoutTable:
     def to_dict(self):
         return dict(name=self.name, size=self.size, gross_multipliers=self.gross_multipliers)
 
+    def expected_from(self, distribution):
+        return sum(chance*self.gross_multipliers[f"{wins},{pushes}"]
+                   for (wins, pushes), chance in distribution.items()) - 1
+
     def expected_return(self, predictions):
         if len(predictions) != self.size:
             raise ValueError("Payout size does not match entry size")
@@ -37,5 +41,4 @@ class PayoutTable:
                     key = (wins+dw, pushes+dp)
                     next_distribution[key] = next_distribution.get(key, 0) + weight*chance
             distribution = next_distribution
-        return sum(chance*self.gross_multipliers[f"{wins},{pushes}"]
-                   for (wins, pushes), chance in distribution.items()) - 1
+        return self.expected_from(distribution)

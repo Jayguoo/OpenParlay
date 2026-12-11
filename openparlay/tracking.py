@@ -1,11 +1,25 @@
 import json
+import math
 import sqlite3
 import uuid
 from datetime import datetime, timezone
 
-from .domain import number, required_text, timestamp
+from .domain import Prop, number, required_text, timestamp
 from .market import closing_value, parse_quotes
 from .metrics import probability_metrics
+
+# Settled parlays before hit-rate calibration is treated as meaningful.
+MIN_PARLAY_SAMPLE = 200
+
+
+def wilson_interval(successes, count, z=1.96):
+    if not count:
+        return None
+    rate = successes/count
+    denominator = 1+z*z/count
+    center = (rate+z*z/(2*count))/denominator
+    margin = z*math.sqrt(rate*(1-rate)/count+z*z/(4*count*count))/denominator
+    return [max(0.0, center-margin), min(1.0, center+margin)]
 
 
 class Tracker:
@@ -68,6 +82,32 @@ class Tracker:
                     "INSERT INTO predictions(run_id, prop_id, payload) VALUES (?, ?, ?)",
                     (run_id, p.prop_id, json.dumps(prediction.to_dict(), allow_nan=False)))
         return run_id
+
+    def first_seen(self, prop_ids):
+        """Earliest saved market price per prop at its current line, for spotting lines that lag the market."""
+        wanted, seen = set(prop_ids), {}
+        for prop_id, created_at, payload in self.connection.execute("""
+            SELECT p.prop_id, run.created_at, p.payload FROM predictions p
+            JOIN runs run ON run.id = p.run_id ORDER BY run.created_at, p.id
+        """):
+            if prop_id in wanted and prop_id not in seen:
+                prediction = json.loads(payload)
+                market = prediction.get("market_comparison")
+                if market:
+                    seen[prop_id] = dict(at=timestamp(created_at), line=prediction["prop"]["line"],
+                                         p_more=market["p_more"])
+        return seen
+
+    def pending_props(self, *, as_of):
+        now, props = timestamp(as_of), {}
+        for prop_id, payload in self.connection.execute("""
+            SELECT p.prop_id, p.payload FROM predictions p
+            LEFT JOIN results r ON r.prop_id = p.prop_id WHERE r.prop_id IS NULL ORDER BY p.id
+        """):
+            prop = Prop(**json.loads(payload)["prop"])
+            if prop.start_time <= now:
+                props[prop_id] = prop
+        return list(props.values())
 
     def settle(self, results, *, as_of):
         now = timestamp(as_of)
@@ -210,6 +250,50 @@ class Tracker:
                     equity_curve=curve,
                     policy="User-confirmed wagers and actual gross returns only. Gross return includes returned stake; refunds count in turnover. All amounts must use the same unit/currency. As-of reports include only records known by that time. Drawdown uses realized settlements.")
 
+    def parlay_report(self, *, as_of=None):
+        """Compare each suggested parlay's predicted hit chance with what actually happened."""
+        now = timestamp(as_of or datetime.now(timezone.utc))
+        results = {row[0]: row[1:] for row in self.connection.execute(
+            "SELECT prop_id, status, value, settled_at FROM results")}
+        seen, predicted, hits, returns, expected, pending, voided = set(), [], 0, [], [], 0, 0
+        for created_at, config, entries in self.connection.execute(
+                "SELECT created_at, config, entries FROM runs ORDER BY created_at, id").fetchall():
+            if timestamp(created_at) > now:
+                continue
+            gross = (json.loads(config).get("payouts") or {}).get("gross_multipliers")
+            for entry in json.loads(entries):
+                key = frozenset((p["prop"]["prop_id"], p["side"]) for p in entry["picks"])
+                if key in seen:
+                    continue
+                seen.add(key)
+                outcomes = [results.get(p["prop"]["prop_id"]) for p in entry["picks"]]
+                if any(r is None or timestamp(r[2]) > now for r in outcomes):
+                    pending += 1
+                    continue
+                if any(r[0] == "void" for r in outcomes):
+                    voided += 1
+                    continue
+                wins = pushes = 0
+                for pick, (_, value, _) in zip(entry["picks"], outcomes):
+                    line = pick["prop"]["line"]
+                    pushes += value == line
+                    wins += (value > line) if pick["side"] == "more" else (value < line)
+                predicted.append(entry["all_win_probability"])
+                hits += wins == len(outcomes)
+                if gross and entry.get("expected_return") is not None:
+                    returns.append(gross[f"{wins},{pushes}"]-1)
+                    expected.append(entry["expected_return"])
+        count = len(predicted)
+        interval = wilson_interval(hits, count)
+        mean = sum(predicted)/count if count else None
+        return dict(settled=count, pending=pending, voided=voided, predicted_hit_rate=mean,
+                    actual_hit_rate=hits/count if count else None, actual_hit_interval=interval,
+                    expected_roi=sum(expected)/len(expected) if expected else None,
+                    actual_roi=sum(returns)/len(returns) if returns else None,
+                    enough_data=count >= MIN_PARLAY_SAMPLE, required_samples=MIN_PARLAY_SAMPLE,
+                    calibrated=interval[0] <= mean <= interval[1] if count >= MIN_PARLAY_SAMPLE else None,
+                    policy="Each distinct suggested parlay counts once, at its first prediction. Voided parlays are excluded.")
+
     def report(self, *, league=None, scope="first", run_id=None, model_version=None, as_of=None):
         if scope not in {"first", "latest", "selected"}:
             raise ValueError("Report scope must be first, latest, or selected")
@@ -229,6 +313,7 @@ class Tracker:
                       scope=scope,
                       scoring_policy="One prediction per prop after filters: earliest for first; latest for latest or selected. Selected includes only saved entry picks, not confirmed wagers. Binary metrics condition on no tie; voids excluded.")
         seen, binary, multiclass, market_samples, paired_samples, clvs = set(), [], [], [], [], []
+        by_side = {side: dict(wins=0, losses=0) for side in ("more", "less")}
         for prop_id, payload, status, value, saved_run, saved_entries, created_at, settled_at in rows:
             prediction = json.loads(payload)
             if (as_of is not None and timestamp(created_at) > now) or (run_id and saved_run != run_id) or (model_version and prediction["model_version"] != model_version):
@@ -262,6 +347,7 @@ class Tracker:
                 continue
             won = actual_side == prediction["side"]
             report["wins" if won else "losses"] += 1
+            by_side[prediction["side"]]["wins" if won else "losses"] += 1
             binary.append((prediction["conditional_probability"], int(won)))
             if prediction.get("market_comparison"):
                 market_samples.append((prediction["market_comparison"]["probability"], int(won)))
@@ -278,4 +364,10 @@ class Tracker:
                                             model=probability_metrics(paired_samples),
                                             market=probability_metrics(market_samples))
         report["clv"] = dict(count=len(clvs), mean_probability_clv=sum(clvs)/len(clvs) if clvs else None)
+        for row in by_side.values():
+            decided = row["wins"]+row["losses"]
+            row.update(hit_rate=row["wins"]/decided if decided else None,
+                       hit_interval=wilson_interval(row["wins"], decided))
+        report["by_side"] = by_side
+        report["parlays"] = self.parlay_report(as_of=as_of)
         return report

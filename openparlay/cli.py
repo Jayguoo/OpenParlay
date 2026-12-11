@@ -5,16 +5,22 @@ import json
 import sqlite3
 import sys
 from collections import Counter, defaultdict
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+from itertools import zip_longest
 from pathlib import Path
 
-from .domain import History, LEAGUES, Prop, timestamp
+from .domain import History, LEAGUES, Prediction, Prop, timestamp
 from .model import project
-from .optimizer import ineligible_reason, optimize
-from .providers import fetch_apify, normalize_props, read_history, read_json
+from .optimizer import conflicting_lines, ineligible_reason, optimize
+from .providers import (KALSHI_SERIES, MLB_MARKETS, fetch_apify, fetch_kalshi, fetch_mlb_context,
+                        fetch_mlb_history, fetch_mlb_results, fetch_odds_api, normalize_props,
+                        read_history, read_json, write_history)
 from .tracking import Tracker
 from .backtest import apply_model, backtest, validate_model
-from .market import MarketQuote, compare_market, parse_quotes
+from .market import (DEFAULT_MAX_BOOK_SPREAD, DEFAULT_MIN_BOOKS, MarketQuote, book_agreement, compare_market,
+                     market_outcomes, parse_quotes)
+from .parlay import JointModel, cap_portfolio, estimate_correlations, read_parlay
 from .payouts import PayoutTable
 
 
@@ -23,15 +29,50 @@ MODEL_NOTICE = (
     "No injury, lineup, opponent, playing-time features, or learned correlation model. "
     "Use held-out Brier, log loss, and reliability bins to assess each league/market model."
 )
+MARKET_ONLY_VERSION = "market-consensus-v1"
+# Bookmakers requested by default: the market-leading books first. Extra books cost no more credits up to 10.
+DEFAULT_BOOKS = ("prizepicks", "pinnacle", "betonlineag", "draftkings", "fanduel", "betmgm", "betrivers")
+# A market move this large, with the PrizePicks line unchanged, marks the line as lagging.
+STALE_MOVE = .03
+
+
+def with_line_movement(prediction, seen, now):
+    market = prediction.market_comparison
+    if not market:
+        return prediction
+    first = seen.get(prediction.prop.prop_id)
+    if not first or first["line"] != prediction.prop.line:
+        return replace(prediction, market_comparison=dict(market, line_age_minutes=0.0, market_move=0.0,
+                                                          stale_signal=False))
+    move = market["p_more"]-first["p_more"]
+    move = move if prediction.side == "more" else -move
+    return replace(prediction, market_comparison=dict(
+        market, line_age_minutes=(now-first["at"]).total_seconds()/60, market_move=move,
+        stale_signal=move >= STALE_MOVE))
 
 
 def run_pipeline(props, history, tracker, *, now, league="ALL", size=2, count=5,
                  window=30, min_games=10, min_probability=0, max_age_minutes=15,
                  max_history_days=365, quotes=(), payouts=None, models=(),
                  min_edge=0, min_ev=0, correlations=None, research=False,
-                 max_exposure=1, max_correlation=.25, max_model_days=90, probability_haircut=.05):
+                 max_exposure=1, max_correlation=.25, max_model_days=90, probability_haircut=.05,
+                 market_only=False, context=None, allow_same_game=False, bankroll=None,
+                 kelly_multiplier=.25, max_stake=None, format_tables=(), min_books=1, max_book_spread=1.0):
     if type(max_model_days) is not int or max_model_days < 1:
         raise ValueError("max_model_days must be a positive integer")
+    if type(min_books) is not int or min_books < 1 or not 0 <= max_book_spread <= 1:
+        raise ValueError("Require at least one book and a book gap between zero and one")
+    if market_only and (not payouts or models or research):
+        raise ValueError("Market-only mode requires a payout table and no model or research mode")
+    if allow_same_game and not payouts:
+        raise ValueError("Same-game entries require a payout table")
+    if bankroll is not None and bankroll <= 0 or max_stake is not None and max_stake <= 0:
+        raise ValueError("Bankroll and maximum stake must be positive")
+    if not 0 < kelly_multiplier <= 1:
+        raise ValueError("Kelly multiplier must be above zero and at most one")
+    context = context or {}
+    estimates = estimate_correlations([r for r in history if r.completed_at < now]) if payouts else {}
+    joint = JointModel(estimates)
     model_map = {}
     for artifact in models:
         validate_model(artifact, as_of=now)
@@ -54,10 +95,28 @@ def run_pipeline(props, history, tracker, *, now, league="ALL", size=2, count=5,
             reasons.append("model_expired")
         if reasons:
             model_blocks["/".join(segment)] = reasons
+    conflicts = conflicting_lines(selected, as_of=now, max_age_minutes=max_age_minutes)
+    seen = tracker.first_seen(p.prop_id for p in selected)
     for prop in selected:
         reason = ineligible_reason(prop, as_of=now, max_age_minutes=max_age_minutes)
+        if not reason and prop.prop_id in conflicts:
+            reason = "conflicting_lines"
+        reason = reason or context.get(prop.prop_id, {}).get("blocked")
         if reason:
             skipped[reason] += 1
+            continue
+        if market_only:
+            outcomes = market_outcomes(prop, quotes, as_of=now, max_age_minutes=max_age_minutes)
+            if outcomes is None:
+                skipped["no_fresh_market"] += 1
+                continue
+            p_more, p_less, p_push, market = outcomes
+            side = "more" if p_more >= p_less else "less"
+            probability = market["p_more"] if side == "more" else 1-market["p_more"]
+            predictions.append(with_line_movement(Prediction(
+                prop, None, p_more, p_less, p_push, 0,
+                max(timestamp(q["observed_at"]) for q in market["quotes"]), MARKET_ONLY_VERSION, side,
+                dict(market, side=side, probability=probability, edge=0.0)), seen, now))
             continue
         artifact = model_map.get((prop.league, prop.market))
         settings = artifact["config"] if artifact else dict(window=window, min_games=min_games,
@@ -69,22 +128,51 @@ def run_pipeline(props, history, tracker, *, now, league="ALL", size=2, count=5,
         else:
             if artifact:
                 prediction = apply_model(prediction, artifact, as_of=now)
-            prediction = compare_market(prediction, quotes, as_of=now, max_age_minutes=max_age_minutes)
+            prediction = with_line_movement(
+                compare_market(prediction, quotes, as_of=now, max_age_minutes=max_age_minutes), seen, now)
             predictions.append(prediction)
             if artifact and "/".join((prop.league, prop.market)) not in model_blocks:
                 validated.append(prediction)
-    candidates = predictions if research else validated if payouts else []
-    result = optimize(candidates, size=size, count=count, as_of=now,
-                      min_probability=min_probability, max_age_minutes=max_age_minutes,
-                      payouts=payouts, min_edge=min_edge, min_ev=min_ev, correlations=correlations,
-                      max_exposure=None if research else max_exposure, max_correlation=max_correlation,
-                      probability_haircut=probability_haircut)
+    candidates = predictions if research or market_only else validated if payouts else []
+    unconfirmed = Counter()
+    confirmed = []
+    for prediction in candidates:
+        reason = (book_agreement(prediction.market_comparison, min_books=min_books, max_spread=max_book_spread)
+                  if prediction.market_comparison else None)
+        if reason:
+            unconfirmed[reason] += 1
+        else:
+            confirmed.append(prediction)
+    candidates = confirmed
+    search = dict(as_of=now, min_probability=min_probability, max_age_minutes=max_age_minutes,
+                  min_edge=min_edge, min_ev=min_ev, correlations=correlations, max_correlation=max_correlation,
+                  probability_haircut=probability_haircut, require_edge=not market_only,
+                  joint=joint if allow_same_game else None)
+    result = optimize(candidates, size=size, count=count, payouts=payouts,
+                      max_exposure=None if research else max_exposure, **search)
+    readings = cap_portfolio([read_parlay(entry.picks, joint=joint, now=now, payouts=payouts,
+                                          haircut=probability_haircut, context=context, bankroll=bankroll,
+                                          fraction=kelly_multiplier, max_stake=max_stake,
+                                          max_age_minutes=max_age_minutes, min_books=min_books,
+                                          max_book_spread=max_book_spread)
+                              for entry in result.entries] if payouts else [], bankroll=bankroll)
+    formats = []
+    for table in format_tables:
+        best = (result if table == payouts else
+                optimize(candidates, size=table.size, count=1, payouts=table, **search)).entries[:1]
+        formats.append(dict(name=table.name, size=table.size,
+                            expected_return=best[0].expected_return if best else None,
+                            stress_expected_return=best[0].stress_expected_return if best else None,
+                            hit_probability=best[0].all_win_probability if best else None))
     config = dict(league=league, size=size, count=count, window=window, min_games=min_games,
+                  min_books=min_books, max_book_spread=max_book_spread,
+                  allow_same_game=allow_same_game, bankroll=bankroll, kelly_multiplier=kelly_multiplier,
+                  max_stake=max_stake,
                   min_probability=min_probability, max_age_minutes=max_age_minutes,
                   max_history_days=max_history_days, models=list(models),
                   payouts=payouts.to_dict() if payouts else None, min_edge=min_edge, min_ev=min_ev,
                   max_exposure=max_exposure, max_correlation=max_correlation, max_model_days=max_model_days,
-                  probability_haircut=probability_haircut,
+                  probability_haircut=probability_haircut, market_only=market_only,
                   correlations=[dict(prop_ids=sorted(pair), correlation=value)
                                 for pair, value in sorted((correlations or {}).items(), key=lambda item: sorted(item[0]))])
     tracker.save_market(quotes, as_of=now)
@@ -95,16 +183,41 @@ def run_pipeline(props, history, tracker, *, now, league="ALL", size=2, count=5,
                 eligible_candidates=result.eligible_candidates,
                 searched_candidates=result.searched_candidates,
                 search_truncated=result.search_truncated,
-                status="synthetic_research" if research else "entries_generated" if result.entries else
+                status="synthetic_research" if research else
+                       ("market_only_entries" if result.entries else "no_qualifying_entries") if market_only else
+                       "entries_generated" if result.entries else
                        "research_only" if not payouts or not models else
                        "model_not_qualified" if not validated and model_blocks else
                        "search_incomplete" if result.search_truncated else "no_qualifying_entries",
-                requirements="Recommendations require an unexpired model with validation evidence against matched market odds, fresh matching two-sided sportsbook odds, and an explicit payout table. Each leg must have positive model-minus-market probability edge and each entry positive EV.",
+                requirements="Market-only: each leg's probability is the fresh margin-removed market consensus at the exact PrizePicks line (no model, no claimed edge over the market); each entry needs positive EV after the probability haircut. The payout table, not a model, is the source of any edge." if market_only else
+                             "Recommendations require an unexpired model with validation evidence against matched market odds, fresh matching two-sided sportsbook odds, and an explicit payout table. Each leg must have positive model-minus-market probability edge and each entry positive EV.",
                 model_blocks=model_blocks,
                 portfolio_policy="Greedy highest-EV entries under per-player and per-game exposure caps; no claim of globally optimal portfolio",
                 model_covered_props=len(validated),
-                entries=[entry.to_dict() for entry in result.entries],
+                unconfirmed=dict(unconfirmed), min_books=min_books, max_book_spread=max_book_spread,
+                formats=formats,
+                correlations=[dict(markets=list(key[:2]), relation=key[2], **value)
+                              for key, value in sorted(estimates.items())],
+                entries=[dict(entry.to_dict(), reading=reading) if reading else entry.to_dict()
+                         for entry, reading in zip_longest(result.entries, readings)],
                 predictions=[prediction.to_dict() for prediction in predictions])
+
+
+def fetch_board(*, markets, books=DEFAULT_BOOKS, max_spread=.05, now, api_key=None):
+    props, quotes, skipped, remaining = fetch_odds_api(markets=markets, books=books, now=now, api_key=api_key)
+    kalshi_markets = tuple(m for m in markets if m in KALSHI_SERIES.values())
+    kalshi_quotes, kalshi_skipped = (fetch_kalshi(markets=kalshi_markets, max_spread=max_spread, now=now)
+                                     if kalshi_markets else ([], {}))
+    return dict(props=props, quotes=quotes + kalshi_quotes, kalshi_quotes=len(kalshi_quotes),
+                skipped=dict(odds_api=skipped, kalshi=kalshi_skipped), credits_remaining=remaining)
+
+
+def write_new_json(items):
+    for path, data in items:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("x", encoding="utf-8") as stream:
+            json.dump(data, stream, indent=2, allow_nan=False)
+            stream.write("\n")
 
 
 def example_data(now, *, leagues=("MLB", "NBA", "NFL"), per_league=3):
@@ -131,7 +244,6 @@ def example_payouts():
 
 
 def example_archive(now, league="MLB"):
-    from dataclasses import replace
     props, history, results, quotes = [], [], [], []
     beginning = now-timedelta(days=40)
     for day in range(30):
@@ -177,7 +289,7 @@ def schema(now):
         history_contract="One completed player/league/market/game per row. Market and player_id must exactly match normalized props. Only completed_at before prediction time is used.",
         apify_player_matching="logiover/prizepicks-scraper omits player IDs: normalized player_id is 'name:' + lowercased player name with collapsed whitespace. Use the same ID in historical rows; disambiguate names before import if needed.",
         source_contract="Use one fresh logiover/prizepicks-scraper dataset snapshot. fetch-lines converts its camelCase schema to the example_props schema. Other scrapers need their own mapping.",
-        exclusions="Combo props, leagues other than MLB/NBA/NFL, nonstandard/promo odds, stale snapshots, started games, and insufficient history are excluded. Entries require distinct players, distinct games, and at least two teams.",
+        exclusions="Combo props, leagues other than MLB/NBA/NFL, nonstandard/promo odds, stale snapshots, started games, lines that are not positive multiples of 0.5, players with more than one active standard line for the same game/market, and insufficient history are excluded. Entries require distinct players, distinct games, and at least two teams.",
         settlement_contract="Import only official final stats (status=final) or voids (status=void). Ties are determined against the saved line. Conflicting settlements are rejected. Reboots/DNPs must be supplied as voids.",
         model_notice=MODEL_NOTICE,
         commands=["python -m openparlay fetch-lines --dataset-id DATASET_ID --output lines.json",
@@ -204,9 +316,32 @@ def build_parser():
     fetch = commands.add_parser("fetch-lines", help="Read an existing Apify dataset; does not run a paid actor")
     fetch.add_argument("--dataset-id", required=True)
     fetch.add_argument("--output", type=Path, help="New normalized JSON file (default: stdout)")
+    odds = commands.add_parser("fetch-board", help="Free MLB board: PrizePicks lines from The Odds API (needs ODDS_API_KEY) and live Kalshi prices")
+    odds.add_argument("--market", action="append", choices=sorted(MLB_MARKETS),
+                      help="Repeatable; each market costs one Odds API credit per game (default: pitcher_strikeouts)")
+    odds.add_argument("--books", default=",".join(DEFAULT_BOOKS),
+                      help="Comma-separated Odds API bookmaker keys; must include prizepicks. Extra books cost no more credits up to 10")
+    odds.add_argument("--max-spread", type=float, default=.05,
+                      help="Skip Kalshi markets whose bid/ask spread exceeds this (default: 0.05)")
+    odds.add_argument("--lines-output", type=Path, default=Path("lines.json"))
+    odds.add_argument("--odds-output", type=Path, default=Path("odds.json"))
+    odds.add_argument("--archive-dir", type=Path, default=Path("archive"),
+                      help="Also save a timestamped copy of both files here for later backtests")
+    web = commands.add_parser("serve", help="Open the local web interface (http://127.0.0.1 only)")
+    web.add_argument("--port", type=int, default=8777)
+    web.add_argument("--db", type=Path, default=Path("openparlay.sqlite3"))
+    web.add_argument("--payouts-dir", type=Path, default=Path("payouts"))
+    web.add_argument("--archive-dir", type=Path, default=Path("archive"))
+    web.add_argument("--no-browser", action="store_true")
+    hist = commands.add_parser("fetch-mlb-history", help="Free MLB Stats API game logs for every player in a lines file")
+    hist.add_argument("--lines", type=Path, required=True)
+    hist.add_argument("--output", type=Path, default=Path("history.csv"))
+    hist.add_argument("--seasons", help="Comma-separated seasons (default: last year and this year)")
     generate = commands.add_parser("generate", help="Project fresh lines, generate entries, and save predictions")
     generate.add_argument("--lines", type=Path, required=True)
-    generate.add_argument("--history", type=Path, required=True)
+    generate.add_argument("--history", type=Path, help="Required unless --market-only")
+    generate.add_argument("--market-only", action="store_true",
+                          help="Price legs from fresh market consensus (e.g. Kalshi) instead of a validated model; requires --payouts and --market-odds")
     generate.add_argument("--source", choices=["normalized", "apify"], default="normalized")
     generate.add_argument("--league", type=str.upper, choices=["ALL", *sorted(LEAGUES)], default="ALL")
     generate.add_argument("--size", type=int, choices=range(2, 7), default=2)
@@ -231,6 +366,20 @@ def build_parser():
     generate.add_argument("--max-model-days", type=int, default=90)
     generate.add_argument("--probability-haircut", type=float, default=.05,
                           help="Entry EV must remain positive after reducing each leg's win probability by this amount")
+    generate.add_argument("--min-books", type=int,
+                          help=f"Books that must price a leg's exact line (default: {DEFAULT_MIN_BOOKS} with --market-only, otherwise 1)")
+    generate.add_argument("--max-book-spread", type=float, default=DEFAULT_MAX_BOOK_SPREAD,
+                          help=f"Largest gap between those books' probabilities (default: {DEFAULT_MAX_BOOK_SPREAD})")
+    generate.add_argument("--allow-same-game", action="store_true",
+                          help="Allow two legs from one game when --history gives a known correlation")
+    generate.add_argument("--news", action="store_true",
+                          help="Check MLB lineups, probable starters, and weather; drop legs that cannot play")
+    generate.add_argument("--bankroll", type=float, help="Convert suggested stake fractions into amounts")
+    generate.add_argument("--kelly-multiplier", type=float, default=.25,
+                          help="Fraction of full Kelly to stake (default: 0.25)")
+    generate.add_argument("--max-stake", type=float, help="Largest amount the platform lets you enter")
+    generate.add_argument("--compare-payouts", type=Path,
+                          help="Directory of payout tables to compare; reports the best entry in each")
     back = commands.add_parser("backtest", help="Evaluate archived decisions with chronological calibration/validation/test periods")
     back.add_argument("--lines", type=Path, required=True)
     back.add_argument("--history", type=Path, required=True)
@@ -259,6 +408,8 @@ def build_parser():
     settle = commands.add_parser("settle", help="Import final results or voids from JSON")
     settle.add_argument("--results", type=Path, required=True)
     settle.add_argument("--db", type=Path, default=Path("openparlay.sqlite3"))
+    auto_settle = commands.add_parser("settle-mlb", help="Settle pending MLB props from official final box scores")
+    auto_settle.add_argument("--db", type=Path, default=Path("openparlay.sqlite3"))
     report = commands.add_parser("report", help="Show saved prediction hit rate and Brier scores")
     report.add_argument("--db", type=Path, default=Path("openparlay.sqlite3"))
     report.add_argument("--league", type=str.upper, choices=sorted(LEAGUES))
@@ -349,11 +500,49 @@ def main(argv=None):
                     stream.write("\n")
                 print(f"Saved {args.output}", file=sys.stderr)
                 return 0
+        elif args.command == "serve":
+            from .web import serve
+            serve(port=args.port, db=args.db, payouts_dir=args.payouts_dir, archive_dir=args.archive_dir,
+                  open_browser=not args.no_browser)
+            return 0
+        elif args.command == "fetch-board":
+            stamp = now.strftime("%Y%m%dT%H%M%SZ")
+            paths = [args.lines_output, args.odds_output,
+                     args.archive_dir / f"{stamp}-lines.json", args.archive_dir / f"{stamp}-odds.json"]
+            if existing := [str(p) for p in paths if p.exists()]:
+                raise ValueError("Output already exists: " + ", ".join(existing))
+            board = fetch_board(markets=tuple(args.market or ["pitcher_strikeouts"]),
+                                books=tuple(b.strip() for b in args.books.split(",") if b.strip()),
+                                max_spread=args.max_spread, now=now)
+            lines = [p.to_dict() for p in board["props"]]
+            write_new_json(zip(paths, [lines, board["quotes"], lines, board["quotes"]]))
+            output = dict(props=len(lines), quotes=len(board["quotes"]), kalshi_quotes=board["kalshi_quotes"],
+                          skipped=board["skipped"], credits_remaining=board["credits_remaining"],
+                          saved=[str(p) for p in paths])
+        elif args.command == "fetch-mlb-history":
+            if args.output.exists():
+                raise ValueError(f"Output already exists: {args.output}")
+            seasons = ([int(s) for s in args.seasons.split(",")] if args.seasons
+                       else [now.year - 1, now.year])
+            rows = fetch_mlb_history(normalize_props(read_json(args.lines)), seasons=seasons, now=now)
+            with args.output.open("x", newline="", encoding="utf-8") as stream:
+                write_history(rows, stream)
+            output = dict(history_rows=len(rows), players=len({r.player_id for r in rows}),
+                          saved=str(args.output))
         elif args.command == "generate":
             if args.min_games < 2 or args.window < args.min_games:
                 raise ValueError("Require window >= min_games >= 2")
             props = normalize_props(read_json(args.lines), source=args.source)
-            history = read_history(args.history)
+            if not args.market_only and not args.history:
+                raise ValueError("--history is required unless --market-only")
+            if args.market_only and not (args.payouts and args.market_odds):
+                raise ValueError("--market-only requires --payouts and --market-odds")
+            history = read_history(args.history) if args.history else []
+            if args.allow_same_game and not (args.history and args.payouts):
+                raise ValueError("--allow-same-game requires --history and --payouts")
+            context = fetch_mlb_context(props) if args.news else None
+            tables = ([load_payouts(p) for p in sorted(args.compare_payouts.glob("*.json"))]
+                      if args.compare_payouts else [])
             with Tracker(args.db) as tracker:
                 output = run_pipeline(props, history, tracker, now=now, league=args.league,
                                       size=args.size, count=args.count, window=args.window,
@@ -364,7 +553,12 @@ def main(argv=None):
                                       min_edge=args.min_edge, min_ev=args.min_ev,
                                       correlations=load_correlations(args.correlations, now),
                                       max_exposure=args.max_exposure, max_correlation=args.max_correlation,
-                                      max_model_days=args.max_model_days, probability_haircut=args.probability_haircut)
+                                      max_model_days=args.max_model_days, probability_haircut=args.probability_haircut,
+                                      market_only=args.market_only, context=context,
+                                      allow_same_game=args.allow_same_game, bankroll=args.bankroll,
+                                      kelly_multiplier=args.kelly_multiplier, max_stake=args.max_stake,
+                                      format_tables=tables, max_book_spread=args.max_book_spread,
+                                      min_books=args.min_books or (DEFAULT_MIN_BOOKS if args.market_only else 1))
         elif args.command == "backtest":
             if args.model_output and args.model_output.exists():
                 raise ValueError(f"Output already exists: {args.model_output}")
@@ -400,6 +594,9 @@ def main(argv=None):
                 elif args.command == "settle":
                     settled = tracker.settle(read_json(args.results), as_of=now)
                     output = dict(newly_settled_props=settled, report=tracker.report())
+                elif args.command == "settle-mlb":
+                    results = fetch_mlb_results(tracker.pending_props(as_of=now), now=now)
+                    output = dict(newly_settled_props=tracker.settle(results, as_of=now), report=tracker.report())
                 elif args.command == "record-wager":
                     output = dict(recorded=tracker.record_wager(args.wager_id, args.run_id, args.entry_index,
                                   args.stake, placed_at=args.placed_at, as_of=now), report=tracker.wager_report())

@@ -1,0 +1,5 @@
+{
+  "name": "PrizePicks 2-pick Power (3x); verify against the app before use",
+  "size": 2,
+  "gross_multipliers": {"2,0": 3, "1,1": 1, "0,2": 1, "1,0": 0, "0,1": 0, "0,0": 0}
+}

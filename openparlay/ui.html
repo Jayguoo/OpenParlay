@@ -1,0 +1,872 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OpenParlay</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='3' fill='%232f5bea'/%3E%3Cpath d='M4 11l3-3 2 2 3-4' stroke='white' stroke-width='1.6' fill='none'/%3E%3C/svg%3E">
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #f6f7f9; --panel: #ffffff; --raised: #eef0f4; --text: #16181d; --muted: #5d6471; --line: #e0e3e9;
+    --accent: #2f5bea; --accent-ink: #ffffff; --accent-soft: #e8eefd; --accent-text: #2449c4;
+    --good: #126c34; --good-bg: #e7f6ec; --bad: #b42318; --bad-bg: #fdecea; --warn: #96540a; --warn-bg: #fdf3e1;
+    --bar: #dfe3ea; --focus: #2f5bea;
+    --z-sticky: 10; --z-bar: 20;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0f1115; --panel: #171a21; --raised: #20242d; --text: #e8eaee; --muted: #a2a9b5; --line: #2a2f3a;
+      --accent: #7c9cff; --accent-ink: #0f1115; --accent-soft: #1d2740; --accent-text: #a9bfff;
+      --good: #4ade80; --good-bg: #13291c; --bad: #f87171; --bad-bg: #2d1716; --warn: #fbbf24; --warn-bg: #2b2110;
+      --bar: #2f3541; --focus: #a9bfff;
+    }
+  }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+         font: 14px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  h1, h2, h3, p { margin: 0; }
+  h1 { font-size: 17px; font-weight: 700; }
+  h2 { font-size: 15px; font-weight: 650; text-wrap: balance; }
+  a { color: var(--accent-text); }
+  .muted { color: var(--muted); }
+  .small { font-size: 13px; }
+  .pos { color: var(--good); } .neg { color: var(--bad); } .warn { color: var(--warn); }
+  .num { font-variant-numeric: tabular-nums; }
+  :focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+
+  /* Controls */
+  button, select, input { font: inherit; color: inherit; }
+  button { cursor: pointer; border-radius: 7px; border: 1px solid var(--line); background: var(--panel);
+           padding: 7px 12px; font-weight: 550; transition: background .15s ease-out, border-color .15s ease-out, color .15s ease-out; }
+  button:hover:not(:disabled) { background: var(--raised); }
+  button:active:not(:disabled) { border-color: var(--muted); }
+  button:disabled { opacity: .55; cursor: not-allowed; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); font-weight: 650; }
+  button.primary:hover:not(:disabled) { background: var(--accent); filter: brightness(1.1); }
+  button.primary:disabled { cursor: progress; }
+  button.link { border: 0; background: none; padding: 0; color: var(--accent-text); font-weight: 500; }
+  button.link:hover:not(:disabled) { background: none; text-decoration: underline; }
+  select, input[type=number], input[type=password], input[type=search] {
+    background: var(--panel); border: 1px solid var(--line); border-radius: 7px; padding: 7px 9px; min-width: 0; }
+  input::placeholder { color: var(--muted); opacity: 1; }
+  input[type=number] { width: 62px; }
+  #bankroll, #maxStake { width: 130px; }
+  label.check { display: inline-flex; gap: 7px; align-items: center; }
+
+  /* Top bar */
+  .topbar { position: sticky; top: 0; z-index: var(--z-sticky); background: var(--panel); border-bottom: 1px solid var(--line); }
+  .topbar-inner { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding: 10px 20px; max-width: 1360px; margin: 0 auto; }
+  .tabs { display: flex; gap: 2px; margin-left: 8px; }
+  .tabs button { border-color: transparent; background: none; color: var(--muted); }
+  .tabs button[aria-current=page] { background: var(--raised); color: var(--text); }
+  .topbar-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-left: auto; }
+  .payout-field { display: inline-flex; align-items: center; gap: 6px; }
+
+  /* Page */
+  .page { max-width: 1360px; margin: 0 auto; padding: 16px 20px 40px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; }
+  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; }
+  .pad { padding: 14px 16px; }
+  .banner { padding: 10px 14px; border-radius: 8px; font-weight: 550; }
+  .banner.error { background: var(--bad-bg); color: var(--bad); }
+  .banner.notice { background: var(--warn-bg); color: var(--warn); }
+
+  /* Settings */
+  .settings { display: grid; gap: 16px; }
+  .settings-grid { display: grid; gap: 16px 28px; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); }
+  .field { display: grid; gap: 5px; align-content: start; }
+  .field-title { font-weight: 600; }
+  .hint { font-size: 13px; color: var(--muted); max-width: 60ch; }
+  .checks { display: flex; flex-wrap: wrap; gap: 6px 16px; }
+  .inline { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+
+  /* Layout */
+  .workspace { display: grid; grid-template-columns: minmax(0, 1fr) 360px; gap: 14px; align-items: start; }
+  .slip-column { position: sticky; top: 66px; max-height: calc(100vh - 82px); overflow-y: auto; }
+  .board-column { display: grid; gap: 14px; min-width: 0; }
+
+  /* Start state */
+  .start { padding: 40px 24px; display: grid; gap: 14px; justify-items: center; text-align: center; }
+  .start .steps { display: grid; gap: 6px; margin: 0; padding-left: 22px; text-align: left; max-width: 52ch; }
+  .start .key-field { display: grid; gap: 5px; text-align: left; width: min(380px, 100%); }
+  .start input { width: 100%; }
+
+  /* Summary and suggestions */
+  .summary { display: flex; flex-wrap: wrap; gap: 4px 18px; padding: 0 2px; }
+  .summary b { font-weight: 650; }
+  .section-head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 4px 12px; margin-bottom: 10px; }
+  .suggestions { display: grid; gap: 8px; }
+  .suggestion { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px 14px; align-items: center;
+                padding: 11px 13px; border-radius: 8px; background: var(--good-bg); }
+  .suggestion-legs { margin: 0; padding: 0; list-style: none; font-weight: 600; }
+  .suggestion-meta { grid-column: 1; font-size: 13px; }
+  .suggestion button { grid-column: 2; grid-row: 1 / span 2; }
+
+  /* Board */
+  .board-tools { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding: 12px 14px; border-bottom: 1px solid var(--line); }
+  .segmented { display: inline-flex; gap: 2px; padding: 2px; background: var(--raised); border-radius: 8px; }
+  .segmented button { border: 0; background: none; padding: 5px 10px; color: var(--muted); font-weight: 550; }
+  .segmented button:hover:not(:disabled) { background: none; color: var(--text); }
+  .segmented button[aria-pressed=true] { background: var(--panel); color: var(--text); box-shadow: 0 1px 2px rgb(0 0 0 / .12); }
+  .board-tools input[type=search] { flex: 1 1 150px; }
+  .table-wrap { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; }
+  th, td { text-align: left; padding: 10px 14px; border-bottom: 1px solid var(--line); vertical-align: middle; }
+  th { font-size: 13px; color: var(--muted); font-weight: 550; }
+  tbody tr:last-child td { border-bottom: 0; }
+  td.right, th.right { text-align: right; }
+  .player { display: inline-flex; gap: 7px; align-items: baseline; border: 0; background: none; padding: 0; text-align: left; font-weight: 600; }
+  .player:hover:not(:disabled) { background: none; text-decoration: underline; }
+  .chevron { display: inline-block; font-size: 10px; color: var(--muted); transition: transform .15s ease-out; }
+  [aria-expanded=true] > .chevron { transform: rotate(90deg); }
+  .sub { font-size: 13px; color: var(--muted); }
+  .sides { display: inline-grid; grid-template-columns: 1fr 1fr; gap: 4px; }
+  .side { display: grid; justify-items: center; min-width: 74px; padding: 4px 8px; line-height: 1.25; }
+  .side small { font-size: 12px; font-weight: 500; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .side.favored { border-color: var(--muted); }
+  .side[aria-pressed=true], .side[aria-pressed=true]:hover:not(:disabled) { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
+  .side[aria-pressed=true] small { color: inherit; }
+  tr.picked > td { background: var(--accent-soft); }
+  tr.dim td { color: var(--muted); }
+  tr.dim .player { font-weight: 500; }
+  .gap { display: inline-flex; align-items: center; gap: 8px; white-space: nowrap; }
+  .bar { position: relative; width: 64px; height: 6px; background: var(--bar); border-radius: 3px; }
+  .bar i { position: absolute; top: 0; height: 6px; border-radius: 3px; }
+  .bar b { position: absolute; left: 50%; top: -3px; width: 1px; height: 12px; background: var(--muted); }
+  .tag { display: inline-block; font-size: 12px; padding: 1px 7px; border-radius: 5px; background: var(--raised); color: var(--muted); white-space: nowrap; }
+  .tag.good { background: var(--good-bg); color: var(--good); }
+  .tag.warn { background: var(--warn-bg); color: var(--warn); }
+  .tags { display: flex; flex-wrap: wrap; gap: 4px; }
+  .detail-row td { background: var(--bg); padding: 12px 14px 14px 32px; }
+  .details-grid { display: grid; gap: 10px 28px; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); }
+  .detail-title { font-size: 13px; color: var(--muted); margin-bottom: 3px; }
+  .empty { padding: 32px 18px; text-align: center; display: grid; gap: 8px; justify-items: center; }
+  .empty-inline { padding: 2px 0; }
+  .skeleton { display: block; height: 14px; border-radius: 4px; background: var(--raised); animation: pulse 1.2s ease-in-out infinite; }
+  @keyframes pulse { 50% { opacity: .45; } }
+
+  /* Slip */
+  .slip-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; padding: 14px 16px 10px; }
+  .slip-legs { list-style: none; margin: 0; padding: 0 16px; display: grid; gap: 8px; }
+  .slip-leg { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 2px 10px; align-items: center;
+              padding-bottom: 8px; border-bottom: 1px solid var(--line); }
+  .slip-leg .name { font-weight: 600; overflow-wrap: anywhere; }
+  .slip-leg .remove { grid-column: 3; grid-row: 1 / span 2; border: 0; background: none; padding: 4px 7px; color: var(--muted); font-size: 16px; line-height: 1; }
+  .slip-leg .win { grid-column: 2; grid-row: 1 / span 2; font-weight: 600; font-variant-numeric: tabular-nums; }
+  .slip-empty { padding: 4px 16px 18px; display: grid; gap: 6px; }
+  .slip-body { padding: 14px 16px 16px; display: grid; gap: 12px; }
+  .hit-number { font-size: 34px; line-height: 1.1; font-weight: 700; font-variant-numeric: tabular-nums; letter-spacing: -.01em; }
+  .verdict { padding: 8px 11px; border-radius: 8px; font-weight: 600; }
+  .verdict.pos { background: var(--good-bg); }
+  .verdict.neg { background: var(--bad-bg); }
+  .verdict.warn { background: var(--warn-bg); }
+  .verdict p { font-weight: 400; font-size: 13px; margin-top: 2px; }
+  .rows { display: grid; gap: 5px; margin: 0; }
+  .rows div { display: flex; justify-content: space-between; gap: 12px; }
+  .rows dt { color: var(--muted); }
+  .rows dd { margin: 0; font-weight: 600; font-variant-numeric: tabular-nums; text-align: right; }
+  .notes { margin: 0; padding-left: 18px; display: grid; gap: 4px; font-size: 13px; }
+  details > summary { cursor: pointer; font-weight: 550; }
+  details[open] > summary { margin-bottom: 10px; }
+  .slip-bar { display: none; }
+
+  /* Track record */
+  .record { display: grid; gap: 14px; max-width: 760px; }
+  .record-groups { display: grid; gap: 20px 32px; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); }
+  .record-groups h3 { font-size: 14px; margin-bottom: 8px; }
+  .glossary { display: grid; gap: 8px; margin: 0; max-width: 72ch; }
+  .glossary dt { font-weight: 600; }
+  .glossary dd { margin: 0 0 4px; color: var(--muted); }
+
+  @media (max-width: 1000px) {
+    .workspace { grid-template-columns: minmax(0, 1fr); }
+    .slip-column { position: static; max-height: none; overflow: visible; scroll-margin-top: 70px; }
+    .slip-bar:not([hidden]) { position: fixed; z-index: var(--z-bar); inset: auto 0 0 0; display: flex; align-items: center; justify-content: space-between;
+      gap: 12px; padding: 10px 16px; background: var(--panel); border-top: 1px solid var(--line); font-weight: 600; }
+    body.has-slip .page { padding-bottom: 76px; }
+  }
+  @media (max-width: 720px) {
+    .topbar-inner { padding: 8px 14px; }
+    .topbar { position: static; }
+    .tabs { margin-left: 0; }
+    .topbar-actions { width: 100%; margin-left: 0; }
+    .topbar-actions #updated { width: 100%; }
+    .topbar-actions #refresh { margin-left: auto; }
+    .page { padding: 12px 12px 32px; }
+    /* The board becomes stacked rows so nothing scrolls sideways. */
+    #boardTable thead { display: none; }
+    #boardTable, #boardTable tbody { display: block; }
+    #boardTable tr:not(.detail-row) { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 6px 10px; padding: 12px 14px; border-bottom: 1px solid var(--line); }
+    #boardTable tr:not(.detail-row) td { display: block; padding: 0; border: 0; background: none; }
+    #boardTable tr.picked { background: var(--accent-soft); }
+    #boardTable td.col-player { grid-column: 1; }
+    #boardTable td.col-sides { grid-column: 2; grid-row: 1 / span 3; align-self: center; }
+    #boardTable td.col-books, #boardTable td.col-edge { grid-column: 1; }
+    #boardTable tr.detail-row { display: block; }
+    #boardTable tr.detail-row td { display: block; padding: 12px 14px; }
+    .side { min-width: 62px; padding: 4px 6px; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    * { transition: none !important; }
+    .skeleton { animation: none; }
+  }
+</style>
+</head>
+<body>
+<header class="topbar">
+  <div class="topbar-inner">
+    <h1>OpenParlay</h1>
+    <nav class="tabs" aria-label="Sections">
+      <button id="tabBoard" aria-current="page">Board</button>
+      <button id="tabRecord">Track record</button>
+    </nav>
+    <div class="topbar-actions">
+      <span id="updated" class="small muted" aria-live="polite"></span>
+      <label class="payout-field small"><span class="muted">Payout</span><select id="payouts"></select></label>
+      <button id="settingsToggle" aria-expanded="false" aria-controls="settings">Settings</button>
+      <button id="refresh" class="primary" hidden>Refresh</button>
+    </div>
+  </div>
+</header>
+
+<main class="page">
+  <section id="settings" class="panel pad settings" aria-label="Settings" hidden>
+    <div class="field">
+      <span class="field-title">Stats to load</span>
+      <div id="markets" class="checks"></div>
+      <span class="hint" id="cost"></span>
+    </div>
+    <div class="settings-grid">
+      <div class="field" id="keySetting" hidden>
+        <label class="field-title" for="apiKey">Odds API key</label>
+        <input id="apiKey" type="password" placeholder="Paste your key" autocomplete="off">
+        <span class="hint">Kept in memory only, and gone when the server stops.</span>
+      </div>
+      <div class="field">
+        <span class="field-title">Books must agree</span>
+        <span class="inline"><input id="minBooks" type="number" min="1" max="8" step="1" value="3" aria-label="Number of books"> books within
+          <input id="maxGap" type="number" min="0" max="100" step="1" value="4" aria-label="Largest gap in points"> points</span>
+        <span class="hint">Slips are only suggested from lines this many books price this closely.</span>
+      </div>
+      <div class="field">
+        <label class="field-title" for="haircut">Safety margin</label>
+        <span class="inline"><input id="haircut" type="number" min="0" max="20" step="1" value="5"> points per leg</span>
+        <span class="hint">A slip must still look profitable with each leg's chance cut by this much.</span>
+      </div>
+      <div class="field">
+        <label class="field-title" for="bankroll">Bankroll</label>
+        <input id="bankroll" type="number" min="0" step="10" placeholder="Optional">
+        <span class="hint">Turns suggested stakes into dollar amounts.</span>
+      </div>
+      <div class="field">
+        <label class="field-title" for="maxStake">Largest entry</label>
+        <input id="maxStake" type="number" min="0" step="5" placeholder="Optional">
+        <span class="hint">Caps the suggested stake at what you can actually enter.</span>
+      </div>
+      <div class="field">
+        <span class="field-title">Player history</span>
+        <label class="check"><input id="withModel" type="checkbox" checked> Show each player's recent record</label>
+        <span class="hint">Adds about 30 seconds to a load. Shown for reference only.</span>
+      </div>
+      <div class="field">
+        <span class="field-title">Same-game suggestions</span>
+        <label class="check"><input id="sameGame" type="checkbox"> Allow two legs from one game</label>
+        <span class="hint">Priced using measured correlation. Check that PrizePicks accepts the combination.</span>
+      </div>
+    </div>
+  </section>
+
+  <div id="error" class="banner error" role="alert" hidden></div>
+  <div id="notice" class="banner notice" role="status" hidden></div>
+
+  <div id="viewBoard">
+    <div class="workspace">
+      <div class="board-column">
+        <section id="start" class="panel start">
+          <h2>See which PrizePicks lines are worth playing</h2>
+          <ol class="steps">
+            <li>Load the board to price today's lines against sportsbooks and Kalshi.</li>
+            <li>Choose More or Less on the players you like, or use a suggested slip.</li>
+            <li>Your slip shows the chance it hits and whether the payout is worth it.</li>
+          </ol>
+          <div class="key-field" id="startKey" hidden>
+            <label class="field-title" for="startApiKey">Odds API key</label>
+            <input id="startApiKey" type="password" placeholder="Paste your key" autocomplete="off">
+            <span class="hint">Needed for PrizePicks lines and sportsbook prices. <a href="https://the-odds-api.com" target="_blank" rel="noopener noreferrer">Get a free key</a>.</span>
+          </div>
+          <button class="primary" id="startLoad">Load board</button>
+          <span class="hint" id="startCost"></span>
+        </section>
+
+        <p id="summary" class="summary small" hidden></p>
+
+        <section id="suggestedPanel" class="panel pad" aria-labelledby="suggestedTitle" hidden>
+          <div class="section-head"><h2 id="suggestedTitle">Suggested slips</h2></div>
+          <div id="suggested" class="suggestions"></div>
+        </section>
+
+        <section id="boardPanel" class="panel" aria-label="Lines" hidden>
+          <div class="board-tools">
+            <div class="segmented" id="views" role="group" aria-label="Which lines to show"></div>
+            <input id="search" type="search" placeholder="Find a player" aria-label="Find a player">
+            <select id="statFilter" aria-label="Filter by stat"></select>
+          </div>
+          <div class="table-wrap"><table id="boardTable">
+            <thead><tr><th>Player</th><th>Books</th><th>Against break-even</th><th class="right">Chance to win</th></tr></thead>
+            <tbody id="legs"></tbody>
+          </table></div>
+          <div id="boardEmpty" class="empty" hidden></div>
+        </section>
+
+        <details id="formatsPanel" class="panel pad" hidden>
+          <summary>Compare payout formats</summary>
+          <div class="table-wrap"><table>
+            <thead><tr><th>Format</th><th class="right">Legs</th><th class="right">Chance to hit</th><th class="right">Expected return</th><th class="right">With safety margin</th></tr></thead>
+            <tbody id="formats"></tbody>
+          </table></div>
+        </details>
+
+        <details class="panel pad">
+          <summary>How to read these numbers</summary>
+          <dl class="glossary">
+            <dt>Chance to win</dt><dd>The sportsbooks' average price with their margin removed, giving sharper books more weight. Ties are left out because they refund.</dd>
+            <dt>Against break-even</dt><dd>How far the leg's chance is above or below what this payout needs. Above break-even is not the same as guaranteed.</dd>
+            <dt>Chance every leg wins</dt><dd>The probability of a full hit, including how legs from one game move together. The range is a rough estimate, not a statistical confidence interval.</dd>
+            <dt>Expected return</dt><dd>The average profit per $1 over many entries. A slip can be good value and still lose most of the time.</dd>
+            <dt>Suggested stake</dt><dd>A quarter of the Kelly bet size using safety-margin chances, capped at 2% per entry and 5% per load.</dd>
+            <dt>Market move</dt><dd>How far prices have moved toward this pick since the line was first seen here.</dd>
+            <dt>Recent record</dt><dd>The player's own results at this line. It isn't validated and doesn't affect suggestions.</dd>
+          </dl>
+          <p class="hint" style="margin-top:10px">Check payouts in the PrizePicks app before entering.</p>
+        </details>
+      </div>
+
+      <aside class="panel slip-column" id="slipPanel" aria-labelledby="slipTitle">
+        <div class="slip-head">
+          <h2 id="slipTitle">Your slip</h2>
+          <button class="link small" id="clearSlip" hidden>Clear</button>
+        </div>
+        <div id="slipEmpty" class="slip-empty">
+          <p class="small muted">Choose More or Less on any player to add them. A slip needs 2 to 6 legs.</p>
+        </div>
+        <ul id="slipLegs" class="slip-legs" hidden></ul>
+        <div id="slipReading" class="slip-body" aria-live="polite" hidden></div>
+      </aside>
+    </div>
+  </div>
+
+  <div id="viewRecord" hidden>
+    <section class="panel pad record">
+      <div class="section-head" style="margin:0">
+        <h2>Are the readings accurate?</h2>
+        <button id="settle" title="Fetches official box scores for finished MLB games">Settle finished games</button>
+      </div>
+      <p id="recordNote" class="small"></p>
+      <div id="record" class="record-groups"></div>
+    </section>
+  </div>
+</main>
+
+<div class="slip-bar" id="slipBar" hidden>
+  <span id="slipBarText"></span>
+  <button class="primary" id="slipBarButton">View slip</button>
+</div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const pct = (x, digits = 1) => x == null ? "–" : (100 * x).toFixed(digits) + "%";
+const points = (x) => (x >= 0 ? "+" : "−") + Math.abs(100 * x).toFixed(1) + " pts";
+const signed = (x, digits = 1) => (x >= 0 ? "+" : "") + pct(x, digits);
+const money = (x) => "$" + x.toFixed(2);
+const sideName = (side) => side === "more" ? "More" : "Less";
+const LABELS = {pitcher_strikeouts: "Strikeouts", pitcher_hits_allowed: "Hits allowed", pitcher_walks: "Walks allowed",
+  pitcher_earned_runs: "Earned runs", batter_hits: "Hits", batter_total_bases: "Total bases", batter_rbis: "RBIs",
+  batter_runs_scored: "Runs", batter_home_runs: "Home runs", batter_strikeouts: "Batter strikeouts", batter_walks: "Batter walks"};
+const STATUS = {no_market_price: "No book prices this line", game_started: "Game started",
+  stale_or_future_snapshot: "Line is out of date", not_pre_game: "Game not available", nonstandard_or_promo: "Promo line",
+  invalid_line: "Invalid line", conflicting_lines: "Two lines listed", game_called_off: "Game called off",
+  not_probable_starter: "Not starting", not_in_lineup: "Not in lineup"};
+const FLAGS = {starter_confirmed: ["Starter confirmed", "good"], starter_unconfirmed: ["Starter not confirmed", "warn"],
+  lineup_confirmed: ["In lineup", "good"], lineup_pending: ["Lineup not posted", "warn"],
+  too_few_books: ["Too few books", "warn"], books_disagree: ["Books disagree", "warn"],
+  line_lagging: ["Line lagging the market", "good"], strong_wind_out: ["Wind blowing out", ""], strong_wind_in: ["Wind blowing in", ""], cold: ["Cold", ""]};
+const BOOKS = {pinnacle: "Pinnacle", betonlineag: "BetOnline", draftkings: "DraftKings", fanduel: "FanDuel",
+  betmgm: "BetMGM", betrivers: "BetRivers", kalshi: "Kalshi"};
+const VERDICTS = {
+  plus_ev: ["Good value", "pos", "Profitable on average, even with the safety margin."],
+  thin_edge: ["Thin edge", "warn", "Profitable on average, but not once the safety margin is applied."],
+  unconfirmed: ["Books don't confirm this", "warn", "The numbers look good, but not enough books agree on the price. No stake suggested."],
+  no_edge: ["Not worth it at this payout", "neg", "On average this loses money."],
+  blocked: ["Can't be played", "neg", "See the reason below."],
+  no_payout: ["No payout table for this size", "warn", "Add one to the payouts folder to see value and stake."]};
+const DEFAULT_MARKETS = ["pitcher_strikeouts", "batter_hits", "batter_total_bases"];
+const STORAGE_KEY = "openparlay-settings";
+const SAVED_INPUTS = ["payouts", "minBooks", "maxGap", "haircut", "bankroll", "maxStake", "withModel", "sameGame"];
+const MAX_LEGS = 6, STALE_MINUTES = 15;
+let config, board, view = "confirmed", checkId = 0, dirty = false;
+const slip = new Map();
+const expanded = new Set();
+
+function el(tag, attrs = {}, ...children) {
+  const node = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (k === "class") node.className = v; else if (k === "text") node.textContent = v;
+    else if (k === "onclick") node.addEventListener("click", v);
+    else if (v !== undefined && v !== null) node.setAttribute(k, v);
+  }
+  node.append(...children);
+  return node;
+}
+
+async function api(path, body) {
+  const response = await fetch(path, body === undefined ? {} : {method: "POST",
+    headers: {"Content-Type": "application/json", "X-OpenParlay": "1"}, body: JSON.stringify(body)});
+  const data = await response.json();
+  if (!response.ok) throw new Error(data.error || response.statusText);
+  return data;
+}
+
+function showError(message) { $("error").textContent = message; $("error").hidden = !message; }
+
+function startTime(iso) {
+  return new Date(iso).toLocaleString([], {weekday: "short", hour: "numeric", minute: "2-digit"});
+}
+
+function payoutLabel(file) {
+  const match = file.match(/^prizepicks-(\w+)-(\d)\.json$/);
+  if (match) return `${match[2]}-pick ${match[1][0].toUpperCase()}${match[1].slice(1)}`;
+  return file.replace(".json", "").replaceAll("-", " ");
+}
+
+function apiKeyValue() { return $("apiKey").value || $("startApiKey").value; }
+
+/* Settings */
+function loadSaved() {
+  try { return JSON.parse(localStorage.getItem(STORAGE_KEY)) || {}; } catch { return {}; }
+}
+
+function saveSettings() {
+  const saved = {markets: selectedMarkets()};
+  for (const id of SAVED_INPUTS) saved[id] = $(id).type === "checkbox" ? $(id).checked : $(id).value;
+  try { localStorage.setItem(STORAGE_KEY, JSON.stringify(saved)); } catch { /* Private windows can refuse storage; settings just won't persist. */ }
+}
+
+function selectedMarkets() {
+  return [...document.querySelectorAll("#markets input:checked")].map((box) => box.value);
+}
+
+function updateCost() {
+  const n = selectedMarkets().length;
+  const remaining = board && board.credits_remaining ? ` You have ${board.credits_remaining} left this month.` : "";
+  const text = `Each load uses about ${n} Odds API credit${n === 1 ? "" : "s"} per game.${remaining} Kalshi and MLB data are free.`;
+  $("cost").textContent = text;
+  $("startCost").textContent = text;
+}
+
+function settingChanged() {
+  saveSettings();
+  updateCost();
+  if (board) { dirty = true; renderUpdated(); }
+}
+
+async function loadConfig() {
+  config = await api("/api/config");
+  const saved = loadSaved();
+  const needKey = !config.has_key;
+  $("startKey").hidden = !needKey;
+  $("keySetting").hidden = !needKey;
+  const chosen = Array.isArray(saved.markets) ? saved.markets : DEFAULT_MARKETS;
+  $("markets").replaceChildren(...config.markets.map((m) => {
+    const box = el("input", {type: "checkbox", value: m});
+    box.checked = chosen.includes(m);
+    box.addEventListener("change", settingChanged);
+    const kalshi = config.kalshi_markets.includes(m);
+    return el("label", {class: "check", title: kalshi ? "Priced by sportsbooks and Kalshi" : "Kalshi doesn't list this stat, so only sportsbooks price it"},
+      box, LABELS[m] || m);
+  }));
+  $("payouts").replaceChildren(...config.payouts.map((p) => el("option", {value: p, text: payoutLabel(p)})));
+  for (const id of SAVED_INPUTS) {
+    if (saved[id] === undefined) continue;
+    if ($(id).type === "checkbox") $(id).checked = saved[id];
+    else if (id !== "payouts" || config.payouts.includes(saved[id])) $(id).value = saved[id];
+  }
+  updateCost();
+}
+
+/* Loading */
+function setLoading(loading) {
+  const text = loading ? ($("withModel").checked || $("sameGame").checked ? "Loading, up to 30s…" : "Loading…") : (board ? "Refresh" : "Load board");
+  for (const id of ["refresh", "startLoad"]) { $(id).disabled = loading; $(id).textContent = text; }
+  $("refresh").hidden = !loading && !board;
+  if (loading && !board) {
+    $("start").hidden = true;
+    $("boardPanel").hidden = false;
+    $("boardEmpty").hidden = true;
+    $("legs").replaceChildren(...Array.from({length: 6}, () => el("tr", {},
+      ...[0, 1, 2, 3].map(() => el("td", {}, el("span", {class: "skeleton"}))))));
+  }
+}
+
+async function refresh() {
+  showError("");
+  $("notice").hidden = true;
+  setLoading(true);
+  try {
+    board = await api("/api/refresh", {
+      markets: selectedMarkets(), payouts: $("payouts").value,
+      probability_haircut: Number($("haircut").value) / 100,
+      with_model: $("withModel").checked, api_key: apiKeyValue() || undefined,
+      allow_same_game: $("sameGame").checked, bankroll: Number($("bankroll").value) || undefined,
+      max_stake: Number($("maxStake").value) || undefined,
+      min_books: Number($("minBooks").value), max_book_spread: Number($("maxGap").value) / 100,
+    });
+    dirty = false;
+    if (apiKeyValue()) { $("startKey").hidden = true; $("keySetting").hidden = true; }
+    if (!board.legs.some((l) => l.market && !l.market.unconfirmed)) view = "priced";
+    if (!board.legs.some((l) => l.market)) view = "all";
+    render();
+    if (board.news_error) { $("notice").textContent = `Lineups and weather weren't checked: ${board.news_error}`; $("notice").hidden = false; }
+    loadRecord().catch((error) => showError(error.message));
+  } catch (error) {
+    showError(error.message);
+    if (!board) {
+      $("boardPanel").hidden = true;
+      $("start").hidden = false;
+    }
+  } finally {
+    setLoading(false);
+    updateCost();
+  }
+}
+
+/* Board */
+function renderUpdated() {
+  if (!board) { $("updated").textContent = ""; return; }
+  const minutes = Math.floor((Date.now() - new Date(board.as_of)) / 60000);
+  const stale = minutes >= STALE_MINUTES;
+  $("updated").className = "small " + (stale || dirty ? "warn" : "muted");
+  $("updated").textContent = dirty ? "Settings changed: refresh to apply"
+    : stale ? `Prices are ${minutes} min old: refresh`
+    : minutes < 1 ? "Updated just now" : `Updated ${minutes} min ago`;
+}
+
+function legCounts() {
+  const priced = board.legs.filter((l) => l.market);
+  return {all: board.legs.length, priced: priced.length, confirmed: priced.filter((l) => !l.market.unconfirmed).length};
+}
+
+function render() {
+  const counts = legCounts();
+  $("start").hidden = true;
+  renderUpdated();
+  $("summary").replaceChildren(
+    el("span", {}, "Each leg needs ", el("b", {text: pct(board.break_even)}), " to break even"),
+    el("span", {}, el("b", {text: `${counts.confirmed} of ${counts.all}`}), ` lines have ${board.min_books}+ books agreeing`));
+  $("summary").hidden = false;
+  renderSuggested(counts);
+  renderViews(counts);
+  const stats = [...new Set(board.legs.map((l) => l.prop.market))].sort();
+  const currentStat = $("statFilter").value;
+  $("statFilter").replaceChildren(el("option", {value: "", text: "All stats"}),
+    ...stats.map((m) => el("option", {value: m, text: LABELS[m] || m})));
+  $("statFilter").value = stats.includes(currentStat) ? currentStat : "";
+  $("formats").replaceChildren(...board.formats.map((f) => el("tr", {class: f.expected_return == null ? "dim" : ""},
+    el("td", {text: f.name.replace(/; verify against the app before use$/, "")}),
+    el("td", {class: "right num", text: String(f.size)}),
+    el("td", {class: "right num", text: pct(f.hit_probability)}),
+    el("td", {class: "right num", text: f.expected_return == null ? "No good slip" : signed(f.expected_return)}),
+    el("td", {class: "right num", text: f.stress_expected_return == null ? "–" : signed(f.stress_expected_return)}))));
+  $("formatsPanel").hidden = false;
+  const priceable = new Set(board.legs.filter((l) => l.market).map((l) => l.prop.prop_id));
+  for (const id of slip.keys()) if (!priceable.has(id)) slip.delete(id);
+  $("boardPanel").hidden = false;
+  renderLegs();
+  renderSlip();
+}
+
+function renderSuggested(counts) {
+  const rows = board.entries.map((e) => {
+    const r = e.reading;
+    const stake = r.stake_fraction ? ` · Stake ${r.stake != null ? money(r.stake) : pct(r.stake_fraction, 2) + " of bankroll"}` : "";
+    return el("div", {class: "suggestion"},
+      el("ul", {class: "suggestion-legs"}, ...e.picks.map((p) => el("li", {text:
+        `${p.prop.player_name} ${sideName(p.side)} ${p.prop.line} ${LABELS[p.prop.market] || p.prop.market}`}))),
+      el("div", {class: "suggestion-meta"},
+        el("span", {class: "pos", text: `${pct(r.hit_probability, 0)} to hit · ${signed(e.expected_return, 0)} expected return`}), stake),
+      el("button", {text: "Use this slip", onclick: () => {
+        slip.clear();
+        for (const p of e.picks) slip.set(p.prop.prop_id, p.side);
+        renderLegs();
+        renderSlip();
+        if (window.matchMedia("(max-width: 1000px)").matches) $("slipPanel").scrollIntoView({block: "start"});
+      }}));
+  });
+  const best = board.legs.find((l) => l.market && !l.market.unconfirmed);
+  const message = counts.confirmed < board.size_needed
+    ? `Only ${counts.confirmed} line${counts.confirmed === 1 ? " has" : "s have"} ${board.min_books}+ books within ${Math.round(100 * board.max_book_spread)} points, so nothing can be suggested yet.`
+    : best && best.market.gap >= 0
+      ? "No slip stays profitable with the safety margin right now. Lines move most near first pitch."
+      : `No slip is worth playing right now. The best confirmed line is ${best ? Math.abs(100 * best.market.gap).toFixed(1) + " points short of" : "below"} break-even.`;
+  $("suggested").replaceChildren(...(rows.length ? rows : [el("p", {class: "empty-inline small muted", text: message})]));
+  $("suggestedPanel").hidden = false;
+}
+
+function renderViews(counts) {
+  const options = [["confirmed", `Books agree (${counts.confirmed})`], ["priced", `All priced (${counts.priced})`], ["all", `All lines (${counts.all})`]];
+  $("views").replaceChildren(...options.map(([key, label]) => el("button", {text: label, "aria-pressed": String(view === key),
+    onclick: () => { view = key; renderViews(legCounts()); renderLegs(); }})));
+}
+
+function visibleLegs() {
+  const query = $("search").value.trim().toLowerCase();
+  const stat = $("statFilter").value;
+  return board.legs.filter((l) => (view === "all" || (l.market && (view === "priced" || !l.market.unconfirmed)))
+    && (!query || l.prop.player_name.toLowerCase().includes(query)) && (!stat || l.prop.market === stat));
+}
+
+function gapCell(gap) {
+  const width = Math.min(Math.abs(gap) / .15, 1) * 32;
+  const fill = el("i");
+  fill.style.width = width + "px";
+  fill.style.left = gap >= 0 ? "32px" : (32 - width) + "px";
+  fill.style.background = gap >= 0 ? "var(--good)" : "var(--bad)";
+  return el("span", {class: "gap num"}, el("span", {class: "bar", "aria-hidden": "true"}, fill, el("b")),
+    el("span", {class: gap >= 0 ? "pos" : "neg", text: points(gap)}));
+}
+
+function tags(flags) {
+  return el("span", {class: "tags"}, ...flags.map((f) => {
+    const [label, tone] = FLAGS[f] || [f, ""];
+    return el("span", {class: "tag " + tone, text: label});
+  }));
+}
+
+function bookPrices(prices, side, flagged) {
+  const names = Object.keys(prices || {});
+  if (!names.length) return el("span", {class: "muted", text: "No book prices"});
+  return el("span", {class: "tags"}, ...names.map((book) => {
+    const win = side === "more" ? prices[book] : 1 - prices[book];
+    return el("span", {class: "tag" + (flagged ? " warn" : ""), text: `${BOOKS[book] || book} ${pct(win, 0)}`});
+  }));
+}
+
+function booksCell(m) {
+  const count = Object.keys(m.book_prices || {}).length;
+  if (m.unconfirmed === "books_disagree") return el("span", {class: "tag warn", text: `${count} books disagree`});
+  if (m.unconfirmed) return el("span", {class: "tag warn", text: `Only ${count} book${count === 1 ? "" : "s"}`});
+  return el("span", {class: "tag good", text: `${count} book${count === 1 ? "" : "s"} agree`});
+}
+
+function chooseSide(id, side) {
+  showError("");
+  if (slip.get(id) === side) slip.delete(id);
+  else if (!slip.has(id) && slip.size >= MAX_LEGS) { showError(`A slip can have up to ${MAX_LEGS} legs. Remove one first.`); return; }
+  else slip.set(id, side);
+  const focusKey = `${id}|${side}`;
+  renderLegs();
+  renderSlip();
+  document.querySelector(`[data-focus="${CSS.escape(focusKey)}"]`)?.focus();
+}
+
+function sideButton(id, side, win, favored) {
+  const picked = slip.get(id) === side;
+  return el("button", {class: "side" + (favored ? " favored" : ""), "aria-pressed": String(picked), "data-focus": `${id}|${side}`,
+    "aria-label": `${sideName(side)}, ${pct(win, 0)} chance`, onclick: () => chooseSide(id, side)},
+    sideName(side), el("small", {text: pct(win, 0)}));
+}
+
+function detailRow(leg) {
+  const m = leg.market, h = leg.model;
+  const flags = [...leg.flags, ...(m && m.stale_signal ? ["line_lagging"] : [])];
+  const news = [];
+  if (leg.info?.batting_order) news.push(`Batting ${leg.info.batting_order}`);
+  if (leg.info?.weather?.temp) news.push(`${leg.info.weather.temp}°, ${leg.info.weather.wind || leg.info.weather.condition}`);
+  if (leg.info?.umpire) news.push(`Home plate: ${leg.info.umpire}`);
+  const block = (title, ...content) => el("div", {}, el("div", {class: "detail-title", text: title}), ...content);
+  const blocks = [];
+  if (m) blocks.push(block(`Each book, ${sideName(m.side)}`, bookPrices(m.book_prices, m.side, m.unconfirmed)));
+  if (m && m.push) blocks.push(block("Chance of a tie", el("span", {class: "num", text: `${pct(m.push, 0)} (refunds the leg)`})));
+  if (m && m.line_age_minutes) blocks.push(block("Market move", el("span", {class: "num", text: `${points(m.market_move)} in ${Math.round(m.line_age_minutes)} min`})));
+  if (m && m.depth != null) blocks.push(block("Kalshi depth", el("span", {class: "num", text: `${m.depth} contracts`})));
+  if (h) blocks.push(block("Recent record", el("span", {class: h && m && h.win - m.win > .05 ? "num warn" : "num",
+    text: `${pct(h.win, 0)} ${sideName(h.side)} over ${h.games} games`})));
+  if (flags.length || news.length) blocks.push(block("News", tags(flags), ...(news.length ? [el("div", {class: "sub", style: "margin-top:4px", text: news.join(" · ")})] : [])));
+  if (!blocks.length) blocks.push(block("Details", el("span", {class: "muted", text: "Nothing more on this line yet."})));
+  return el("tr", {class: "detail-row"}, el("td", {colspan: "4"}, el("div", {class: "details-grid"}, ...blocks)));
+}
+
+function renderLegs() {
+  const legs = visibleLegs();
+  const rows = [];
+  for (const leg of legs) {
+    const p = leg.prop, m = leg.market, id = p.prop_id;
+    const open = expanded.has(id);
+    const issue = [...leg.flags].find((f) => FLAGS[f]?.[1] === "warn");
+    rows.push(el("tr", {class: (m ? "" : "dim") + (slip.has(id) ? " picked" : "")},
+      el("td", {class: "col-player"},
+        el("button", {class: "player", "aria-expanded": String(open), onclick: () => {
+          if (open) expanded.delete(id); else expanded.add(id);
+          renderLegs();
+        }}, el("span", {class: "chevron", "aria-hidden": "true", text: "▶"}), p.player_name),
+        el("div", {class: "sub", text: `${p.line} ${LABELS[p.market] || p.market} · ${p.team} · ${startTime(p.start_time)}`})),
+      el("td", {class: "col-books"}, m ? booksCell(m) : el("span", {class: "small", text: STATUS[leg.status] ?? leg.status}),
+        ...(m && issue ? [" ", tags([issue])] : [])),
+      el("td", {class: "col-edge"}, m ? gapCell(m.gap) : ""),
+      el("td", {class: "col-sides right"}, m
+        ? el("span", {class: "sides"},
+            sideButton(id, "more", m.side === "more" ? m.win : 1 - m.win, m.side === "more"),
+            sideButton(id, "less", m.side === "less" ? m.win : 1 - m.win, m.side === "less"))
+        : "")));
+    if (open) rows.push(detailRow(leg));
+  }
+  $("legs").replaceChildren(...rows);
+  $("boardTable").hidden = !legs.length;
+  $("boardEmpty").hidden = !!legs.length;
+  if (!legs.length) {
+    const filtered = $("search").value.trim() || $("statFilter").value;
+    const message = filtered ? "No lines match that search."
+      : view === "confirmed" ? `No line has ${board.min_books}+ books agreeing right now.`
+      : "No lines to show. PrizePicks may have nothing posted for these stats.";
+    $("boardEmpty").replaceChildren(el("p", {class: "muted", text: message}),
+      ...(!filtered && view === "confirmed" ? [el("button", {text: "Show all priced lines", onclick: () => { view = "priced"; renderViews(legCounts()); renderLegs(); }})] : []));
+  }
+}
+
+/* Slip */
+function renderSlip() {
+  const legs = board ? [...slip].map(([id, side]) => ({leg: board.legs.find((l) => l.prop.prop_id === id), side})).filter((x) => x.leg) : [];
+  document.body.classList.toggle("has-slip", legs.length > 0);
+  $("clearSlip").hidden = !legs.length;
+  $("slipEmpty").hidden = legs.length > 0;
+  $("slipLegs").hidden = !legs.length;
+  $("slipLegs").replaceChildren(...legs.map(({leg, side}) => {
+    const p = leg.prop, m = leg.market;
+    return el("li", {class: "slip-leg"},
+      el("div", {class: "name", text: p.player_name}),
+      el("div", {class: "win", text: pct(m.side === side ? m.win : 1 - m.win, 0)}),
+      el("button", {class: "remove", "aria-label": `Remove ${p.player_name}`, text: "×", onclick: () => { slip.delete(p.prop_id); renderLegs(); renderSlip(); }}),
+      el("div", {class: "sub", text: `${sideName(side)} ${p.line} ${LABELS[p.market] || p.market}`}));
+  }));
+  checkSlip(legs.length);
+}
+
+async function checkSlip(count) {
+  const id = ++checkId;
+  $("slipBar").hidden = !count;
+  if (count < 2) {
+    $("slipBarText").textContent = count ? "1 leg: add one more" : "";
+    $("slipReading").hidden = !count;
+    $("slipReading").replaceChildren(...(count ? [el("p", {class: "small muted", text: "Add one more leg to see the chance it hits."})] : []));
+    return;
+  }
+  $("slipBarText").textContent = `${count} legs`;
+  try {
+    const reading = await api("/api/check", {legs: [...slip].map(([prop_id, side]) => ({prop_id, side}))});
+    if (id === checkId) renderReading(reading);
+  } catch (error) {
+    if (id !== checkId) return;
+    $("slipReading").hidden = false;
+    $("slipReading").replaceChildren(el("p", {class: "small neg", text: error.message}));
+  }
+}
+
+function row(label, value, cls = "") {
+  return el("div", {}, el("dt", {text: label}), el("dd", {class: cls, text: value}));
+}
+
+function renderReading(r) {
+  const [title, tone, explanation] = VERDICTS[r.verdict];
+  const hasPayout = r.expected_return != null;
+  const stake = !hasPayout ? null : !r.stake_fraction ? "None" : r.stake != null ? `${money(r.stake)} (${pct(r.stake_fraction, 2)})` : `${pct(r.stake_fraction, 2)} of bankroll`;
+  const main = [];
+  if (hasPayout) main.push(row("Expected return per $1", signed(r.expected_return), r.expected_return >= 0 ? "pos" : "neg"), row("Suggested stake", stake));
+  const more = [row("Likely range", `${pct(r.hit_range[0], 0)} to ${pct(r.hit_range[1], 0)}`)];
+  if (r.same_game_pairs.length) more.push(row("If legs were unrelated", pct(r.independent_hit_probability)));
+  if (hasPayout) more.push(
+    row("Any profit", pct(r.profit_probability)), row("Stake back", pct(r.refund_probability)), row("Lose stake", pct(r.loss_probability)),
+    row("Return with safety margin", signed(r.stress_expected_return), r.stress_expected_return >= 0 ? "pos" : "neg"));
+  if (r.variance?.typical_worst_losing_streak != null) more.push(row(`Worst losing run in ${r.variance.horizon_entries}`, `About ${r.variance.typical_worst_losing_streak}`));
+  if (r.variance?.drawdown_25pct_probability != null) more.push(row("Chance of a 25% drawdown", pct(r.variance.drawdown_25pct_probability, 0)));
+  const notes = [...r.blocked, ...r.warnings, ...r.same_game_pairs.filter((p) => p.known).map((p) =>
+    `${p.a} + ${p.b}: correlation ${p.rho >= 0 ? "+" : ""}${p.rho.toFixed(2)}, from ${p.pairs.toLocaleString()} same-game pairs`)];
+  if (r.legs.some((l) => l.push > 0)) notes.push("A leg here can tie. A tie isn't a win in the hit chance, but the payout table may still pay it.");
+  const wasOpen = $("slipReading").querySelector("details")?.open;
+  const details = el("details", {},
+    el("summary", {class: "small", text: "More detail"}),
+    el("dl", {class: "rows small"}, ...more),
+    el("div", {class: "tags-list", style: "display:grid;gap:6px;margin-top:10px"}, ...r.legs.map((l) => el("div", {},
+      el("div", {class: "sub", text: `${l.player}, ${sideName(l.side)}`}),
+      bookPrices(l.book_prices, l.side, l.flags.includes("too_few_books") || l.flags.includes("books_disagree"))))));
+  details.open = !!wasOpen;
+  $("slipReading").hidden = false;
+  $("slipReading").replaceChildren(
+    el("div", {}, el("div", {class: "hit-number", text: pct(r.hit_probability, 0)}), el("div", {class: "small muted", text: "chance every leg wins"})),
+    el("div", {class: "verdict " + tone}, title, el("p", {text: explanation})),
+    ...(main.length ? [el("dl", {class: "rows"}, ...main)] : []),
+    ...(notes.length ? [el("ul", {class: "notes"}, ...notes.map((n) => el("li", {text: n})))] : []),
+    details);
+  $("slipBarText").textContent = `${r.size} legs · ${pct(r.hit_probability, 0)} to hit`;
+}
+
+/* Track record */
+async function loadRecord() {
+  const r = await api("/api/report");
+  const p = r.parlays, more = r.by_side.more, less = r.by_side.less;
+  const group = (title, ...rows) => el("div", {}, el("h3", {text: title}), el("dl", {class: "rows"}, ...rows));
+  $("record").replaceChildren(
+    group("Parlays", row("Settled", `${p.settled} of ${p.required_samples} needed`), row("Still pending", String(p.pending)),
+      row("Predicted to hit", pct(p.predicted_hit_rate)), row("Actually hit", pct(p.actual_hit_rate)),
+      row("Expected return", p.expected_roi == null ? "–" : signed(p.expected_roi)), row("Actual return", p.actual_roi == null ? "–" : signed(p.actual_roi))),
+    group("Legs", row("More picks hit", pct(more.hit_rate)), row("Less picks hit", pct(less.hit_rate)),
+      row("Beat the closing price by", r.clv.mean_probability_clv == null ? "–" : signed(r.clv.mean_probability_clv))));
+  $("recordNote").className = "small " + (p.enough_data && !p.calibrated ? "warn" : "muted");
+  $("recordNote").textContent = p.enough_data
+    ? (p.calibrated ? "Predicted hit rates match what has actually happened." : "Predicted hit rates don't match what has actually happened, so treat the readings with caution.")
+    : `Too early to judge. Accuracy can't be measured until ${p.required_samples} suggested parlays have settled.`;
+}
+
+async function settle() {
+  $("settle").disabled = true;
+  $("settle").textContent = "Settling…";
+  showError("");
+  try {
+    await api("/api/settle", {});
+    await loadRecord();
+  } catch (error) {
+    showError(error.message);
+  } finally {
+    $("settle").disabled = false;
+    $("settle").textContent = "Settle finished games";
+  }
+}
+
+function showView(name) {
+  const onBoard = name === "board";
+  $("viewBoard").hidden = !onBoard;
+  $("viewRecord").hidden = onBoard;
+  (onBoard ? $("tabBoard") : $("tabRecord")).setAttribute("aria-current", "page");
+  (onBoard ? $("tabRecord") : $("tabBoard")).removeAttribute("aria-current");
+  $("slipBar").style.visibility = onBoard ? "" : "hidden";
+}
+
+$("refresh").addEventListener("click", refresh);
+$("startLoad").addEventListener("click", refresh);
+$("settle").addEventListener("click", settle);
+$("tabBoard").addEventListener("click", () => showView("board"));
+$("tabRecord").addEventListener("click", () => showView("record"));
+$("settingsToggle").addEventListener("click", () => {
+  const open = $("settings").hidden;
+  $("settings").hidden = !open;
+  $("settingsToggle").setAttribute("aria-expanded", String(open));
+});
+$("search").addEventListener("input", () => board && renderLegs());
+$("statFilter").addEventListener("change", () => board && renderLegs());
+$("clearSlip").addEventListener("click", () => { slip.clear(); renderLegs(); renderSlip(); });
+$("slipBarButton").addEventListener("click", () => $("slipPanel").scrollIntoView({block: "start"}));
+for (const id of SAVED_INPUTS) $(id).addEventListener("change", settingChanged);
+setInterval(renderUpdated, 30000);
+Promise.all([loadConfig(), loadRecord()]).catch((error) => showError(error.message));
+</script>
+</body>
+</html>

@@ -1,0 +1,167 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>OpenParlay Tools</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+body{font:14px system-ui,sans-serif;margin:0;background:#0f1216;color:#e6e9ee}
+main{max-width:960px;margin:0 auto;padding:16px}
+nav button{background:#1b2028;color:inherit;border:1px solid #2b3340;padding:8px 14px;cursor:pointer}
+nav button[aria-current=page]{background:#2f6fed}
+section{display:none;margin-top:16px}section.on{display:block}
+input,select{background:#1b2028;color:inherit;border:1px solid #2b3340;padding:6px;margin:2px}
+button.go{background:#2f6fed;color:#fff;border:0;padding:7px 14px;cursor:pointer}
+table{border-collapse:collapse;width:100%;margin-top:10px}
+td,th{border-bottom:1px solid #2b3340;padding:6px;text-align:left}
+#scans section{overflow-x:auto}
+#scanBar label{display:block}
+input{max-width:100%;box-sizing:border-box}
+.pos{color:#4ade80}.err{color:#f87171}.muted{color:#8b95a5}
+</style>
+<main>
+<h1>OpenParlay Tools</h1>
+<nav aria-label="Tools" id="nav"></nav>
+<label for="fmt">Odds format <select id="fmt"><option value="american">American</option><option value="decimal">Decimal</option><option value="fractional">Fractional</option></select></label>
+<p id="error" class="err" role="alert"></p>
+
+<div id="calcs"></div>
+<div id="scanBar" hidden>
+  <label>Sport key <input id="sport" value="americanfootball_nfl"></label>
+  <label>Sharp book <input id="sharp" value="pinnacle"></label>
+  <label>Bankroll <input id="bank" type="number" value="100"></label>
+  <label>Min EV % <input id="minEv" type="number" value="1"></label>
+  <label>Only these books (comma-separated keys, blank = all) <input id="books" placeholder="draftkings,fanduel,betmgm"></label>
+  <span id="bookKeys" class="muted"></span>
+  <label>Odds API key <input id="key" type="password" placeholder="or set ODDS_API_KEY"></label>
+  <button class="go" id="scan">Scan</button>
+  <span id="credits" class="muted"></span>
+</div>
+<div id="scans"><section id="scan-screen"><table id="screenT"></table></section><section id="scan-arb"><p class="note"><strong>Indicative, verify each leg before betting.</strong> Quotes can move, and matching teams/market/line does not guarantee identical settlement rules (voids, shortened games, pitcher changes) across books.</p><table id="arbT"></table></section><section id="scan-ev"><table id="evT"></table></section></div>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const fmt = (x, d = 2) => Number(x).toFixed(d);
+const am = o => (Number(o) > 0 ? "+" : "") + o;
+async function api(path, body) {
+  const r = await fetch(path, {method: "POST", headers: {"Content-Type": "application/json", "X-OpenParlay": "1"},
+    body: JSON.stringify(body)});
+  const data = await r.json();
+  if (!r.ok) throw new Error(data.error || r.statusText);
+  return data;
+}
+const run = fn => async () => { $("error").textContent = ""; try { await fn(); } catch (e) { $("error").textContent = e.message; } };
+const odds = s => s.split(",").map(x => x.trim()).filter(Boolean).map(Number);
+// odds entries -> decimal price (null if unparseable), and back out in a format
+function toDec(s, f) {
+  s = String(s).trim().toLowerCase();
+  if (f === "fractional") {
+    if (s === "evs" || s === "evens" || s === "even") return 2;
+    const match = /^(\d+(?:\.\d+)?)\s*\/\s*(\d+(?:\.\d+)?)$/.exec(s);
+    if (!match || Number(match[2]) === 0) return null;
+    const v = 1 + Number(match[1]) / Number(match[2]);
+    return v > 1 && isFinite(v) ? v : null;
+  }
+  const v = Number(s);
+  if (!s || !isFinite(v)) return null;
+  if (f === "decimal") return v > 1 ? v : null;
+  return Math.abs(v) >= 100 ? (v > 0 ? v / 100 + 1 : 100 / -v + 1) : null;
+}
+function fromDec(d, f) {
+  if (f === "decimal") return String(+d.toFixed(4));
+  if (f === "fractional") {
+    let best = [1, 1], err = Infinity;
+    for (let q = 1; q <= 1000 && err > 1e-9; q++) { const p = Math.round((d - 1) * q), e = Math.abs(p / q - (d - 1)); if (p > 0 && e < err) { err = e; best = [p, q]; } }
+    return best[0] + "/" + best[1];
+  }
+  return am(Math.round(d >= 2 ? (d - 1) * 100 : -100 / (d - 1)));
+}
+const convert = (s, from, to) => s.split(",").map(x => { x = x.trim(); const d = toDec(x, from); return d === null ? x : fromDec(d, to); }).join(", ");
+
+const SCANS = {"scan-screen": "Odds screen", "scan-arb": "Arbitrage", "scan-ev": "+EV"};
+function show(id) {
+  document.querySelectorAll("#nav button").forEach(b => b.toggleAttribute("aria-current", b.dataset.t === id));
+  document.querySelectorAll("#nav button").forEach(b => b.dataset.t === id ? b.setAttribute("aria-current", "page") : b.removeAttribute("aria-current"));
+  document.querySelectorAll("section").forEach(s => s.classList.toggle("on", s.id === id));
+  $("scanBar").hidden = !(id in SCANS);
+}
+function tab(id, title) {
+  const b = document.createElement("button"); b.dataset.t = id; b.textContent = title; b.onclick = () => show(id);
+  $("nav").append(b);
+}
+const label = k => k.replace(/_/g, " ");
+const FMT_NAME = {american: "American", decimal: "Decimal", fractional: "Fractional"};
+const oddsInputs = [];  // {i, l, text, def} for each odds field
+let curFmt = "american";
+function result(out) {
+  return Object.entries(out).map(([k, v]) => `${label(k)}: ${typeof v === "number" ? fmt(v) : v}`).join("\n");
+}
+async function init() {
+  const meta = await (await fetch("/api/tools/meta")).json();
+  for (const [id, c] of Object.entries(meta)) {
+    tab(id, c.title);
+    const s = document.createElement("section"); s.id = id;
+    const pre = document.createElement("pre"), inputs = {};
+    for (const f of c.fields) {
+      const l = document.createElement("label"), i = document.createElement("input");
+      i.value = f.default; inputs[f.key] = i; const t = document.createTextNode(f.label + " "); l.append(t, i);
+      if (f.odds) oddsInputs.push({i, t, label: f.label, def: f.default});
+      s.append(l, document.createElement("br"));
+    }
+    const go = document.createElement("button"); go.className = "go"; go.textContent = "Calculate";
+    go.onclick = run(async () => {
+      const body = {kind: id, odds_format: curFmt}; for (const [k, i] of Object.entries(inputs)) body[k] = i.value;
+      pre.textContent = result(await api("/api/tools/calc", body));
+    });
+    s.addEventListener("keydown", e => { if (e.key === "Enter" && e.target.tagName === "INPUT") { e.preventDefault(); go.click(); } });
+    s.append(go, pre); $("calcs").append(s);
+  }
+  for (const [id, t] of Object.entries(SCANS)) tab(id, t);
+  show("parlay");
+}
+$("fmt").onchange = () => {
+  const to = $("fmt").value;
+  if (oddsInputs.some(o => o.i.value.split(",").some(x => x.trim() && toDec(x, curFmt) === null))) {
+    $("fmt").value = curFmt;
+    $("error").textContent = "Fix invalid odds before changing format.";
+    return;
+  }
+  $("error").textContent = "";
+  for (const o of oddsInputs) {
+    o.i.value = convert(o.i.value, curFmt, to);
+    o.t.textContent = o.label.replace("American", FMT_NAME[to]) + " ";
+  }
+  curFmt = to;
+  if (scanResults) renderScan(scanResults);
+};
+init().catch(e => $("error").textContent = e.message);
+
+let scanResults = null;
+function fill(table, head, rows) {
+  table.replaceChildren();
+  const add = (cells, tag) => { const tr = table.insertRow(); cells.forEach(c => { const e = document.createElement(tag); e.textContent = c; tr.append(e); }); };
+  add(head, "th");
+  rows.forEach(r => add(r, "td"));
+  if (!rows.length) add(["Nothing found."], "td");
+}
+function renderScan(r) {
+  const price = value => fromDec(Number(value), curFmt), name = FMT_NAME[curFmt];
+  fill($("screenT"), ["Game", "Market", "Outcome", "Best book", `Price (${name})`, `All books (${name})`],
+    r.screen.map(x => [x.game, x.market, `${x.outcome} ${x.point ?? ""} ${x.description ?? ""}`, x.best.book, price(x.best.price),
+      x.prices.map(p => `${p.book} ${price(p.price)}`).join(" | ")]));
+  fill($("arbT"), ["Game", "Market", "Margin %", "Profit", "Oldest quote (s)", `Legs (${name} odds)`],
+    r.arbs.map(a => [a.game, a.market, fmt(a.margin_pct), "$" + fmt(a.profit), fmt(a.oldest_age_seconds, 0),
+      a.legs.map(l => `${l.outcome}${l.point == null ? "" : ` ${l.point > 0 ? "+" : ""}${l.point}`} ${l.book} ${price(l.price)} stake $${fmt(l.stake)}`).join(" / ")]));
+  fill($("evT"), ["Game", "Market", "Pick", "Book", `Price (${name})`, "Fair %", "EV %"],
+    r.ev.map(e => [e.game, e.market, `${e.outcome} ${e.point ?? ""}`, e.book, price(e.price), fmt(e.fair_prob * 100, 1), fmt(e.ev_pct)]));
+}
+$("scan").onclick = run(async () => {
+  $("scan").disabled = true;
+  try {
+    const r = await api("/api/tools/scan", {sport: $("sport").value, sharp: $("sharp").value,
+      bankroll: $("bank").value, min_ev: $("minEv").value, books: $("books").value, api_key: $("key").value});
+    $("credits").textContent = r.credits_remaining ? `API credits left: ${r.credits_remaining}` : "";
+    $("bookKeys").textContent = r.books.length ? "Book keys in this scan: " + r.books.join(", ") : "";
+    scanResults = r;
+    renderScan(r);
+  } finally { $("scan").disabled = false; }
+});
+</script>

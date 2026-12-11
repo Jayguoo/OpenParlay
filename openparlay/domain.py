@@ -76,6 +76,7 @@ class History:
     completed_at: datetime
     value: float
     available_at: datetime | None = None
+    team: str | None = None
 
     def __post_init__(self):
         for field in ("player_id", "league", "market", "game_id"):
@@ -103,6 +104,12 @@ class Prediction:
     selected_side: str | None = None
     market_comparison: dict | None = None
     effective_sample_size: float | None = None
+
+    @classmethod
+    def from_dict(cls, data):
+        return cls(Prop(**data["prop"]), data["mean"], data["p_more"], data["p_less"], data["p_push"],
+                   data["sample_size"], timestamp(data["trained_through"]), data["model_version"], data["side"],
+                   data["market_comparison"], data.get("effective_sample_size"))
 
     @property
     def side(self):

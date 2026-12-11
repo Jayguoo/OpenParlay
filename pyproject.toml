@@ -14,3 +14,6 @@ openparlay = "openparlay.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["openparlay*"]
+
+[tool.setuptools.package-data]
+openparlay = ["ui.html", "tools.html", "margins.json"]

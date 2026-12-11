@@ -1,7 +1,7 @@
 import heapq
 import itertools
 import math
-from collections import Counter
+from collections import Counter, defaultdict
 from dataclasses import dataclass, replace
 
 from .domain import timestamp
@@ -25,7 +25,7 @@ class Entry:
                 "stress_expected_return": self.stress_expected_return,
                 "probability_haircut": self.probability_haircut,
                 "stress_policy": "Subtract the haircut from each unconditional win probability, move it to losses, and keep pushes fixed; sensitivity scenario, not a confidence bound",
-                "assumption": "Independent outcomes across different games, conditional on no voids; supplied high correlations excluded, unknown correlations remain unmodeled",
+                "assumption": "Independent outcomes across different games, conditional on no voids; same-game legs, when allowed, use pooled correlations in a Gaussian copula; supplied high correlations excluded, other unknown correlations remain unmodeled",
                 "ranking": "Expected net return per unit stake; absolute correlation only breaks ties" if self.expected_return is not None else "Research only: probability all picks win; no payout estimate"}
 
 
@@ -38,8 +38,21 @@ class OptimizationResult:
     visited_nodes: int
 
 
+def stressed_picks(picks, haircut):
+    stressed = []
+    for pick in picks:
+        win = max(0, pick.probability-haircut)
+        other = 1-win-pick.p_push
+        stressed.append(replace(pick, selected_side=pick.side,
+                                p_more=win if pick.side == "more" else other,
+                                p_less=win if pick.side == "less" else other))
+    return stressed
+
+
 def ineligible_reason(prop, *, as_of, max_age_minutes=15):
     now = timestamp(as_of)
+    if prop.line <= 0 or (prop.line * 2) % 1:
+        return "invalid_line"
     if prop.start_time <= now:
         return "game_started"
     age = (now - prop.observed_at).total_seconds()
@@ -52,12 +65,23 @@ def ineligible_reason(prop, *, as_of, max_age_minutes=15):
     return None
 
 
+def conflicting_lines(props, *, as_of, max_age_minutes=15):
+    lines = defaultdict(set)
+    for p in props:
+        if not ineligible_reason(p, as_of=as_of, max_age_minutes=max_age_minutes):
+            lines[(p.league, p.player_id, p.game_id, p.market)].add(p.line)
+    return {p.prop_id for p in props if len(lines[(p.league, p.player_id, p.game_id, p.market)]) > 1}
+
+
 def optimize(predictions, *, size=2, count=5, as_of, min_probability=.55,
              max_age_minutes=15, candidate_limit=None, max_nodes=200000,
              payouts=None, min_edge=0, min_ev=0, correlations=None,
-             max_correlation=.25, max_exposure=None, probability_haircut=0):
+             max_correlation=.25, max_exposure=None, probability_haircut=0, require_edge=True, joint=None):
+    """With a joint model, up to two legs may share a game when their correlation is known, priced jointly."""
     if size not in range(2, 7) or not 1 <= count <= 100:
         raise ValueError("Entry size must be 2-6 and count must be 1-100")
+    if joint and not payouts:
+        raise ValueError("Same-game pricing requires a payout table")
     if not 0 <= min_probability < 1 or not math.isfinite(max_age_minutes) or max_age_minutes <= 0:
         raise ValueError("Require 0 <= min_probability < 1 and positive max_age_minutes")
     if (candidate_limit is not None and candidate_limit < size) or max_nodes < 1:
@@ -80,7 +104,7 @@ def optimize(predictions, *, size=2, count=5, as_of, min_probability=.55,
                   max_age_minutes=max_age_minutes) and p.probability >= min_probability]
     if payouts:
         candidates = [p for p in candidates if p.market_comparison
-                      and p.market_comparison["edge"] > min_edge]
+                      and (p.market_comparison["edge"] > min_edge or not require_edge)]
     candidates.sort(key=lambda p: (-p.probability, p.prop.prop_id))
     eligible_count = len(candidates)
     if candidate_limit is not None:
@@ -92,17 +116,18 @@ def optimize(predictions, *, size=2, count=5, as_of, min_probability=.55,
     selected_combinations = set()
     heap_limit = 1 if max_exposure else count
 
+    def shares_game(picks):
+        return len({(p.prop.league, p.prop.game_id) for p in picks}) < len(picks)
+
+    def entry_return(picks):
+        if joint and shares_game(picks):
+            return payouts.expected_from(joint.distribution(picks))
+        return payouts.expected_return(picks)
+
     def stressed_return(picks):
         if not payouts:
             return None
-        stressed = []
-        for pick in picks:
-            win = max(0, pick.probability-probability_haircut)
-            other = 1-win-pick.p_push
-            stressed.append(replace(pick, selected_side=pick.side,
-                                    p_more=win if pick.side == "more" else other,
-                                    p_less=win if pick.side == "less" else other))
-        return payouts.expected_return(stressed)
+        return entry_return(stressed_picks(picks, probability_haircut))
 
     def search(start, picks, product, players, games, teams, prop_ids):
         nonlocal visited, truncated
@@ -115,7 +140,7 @@ def optimize(predictions, *, size=2, count=5, as_of, min_probability=.55,
             if len(teams) >= 2:
                 if frozenset(prop_ids) in selected_combinations:
                     return
-                score = payouts.expected_return(picks) if payouts else product
+                score = entry_return(picks) if payouts else product
                 if payouts and score <= min_ev:
                     return
                 if payouts and stressed_return(picks) <= min_ev:
@@ -140,20 +165,28 @@ def optimize(predictions, *, size=2, count=5, as_of, min_probability=.55,
             candidate = candidates[index]
             p = candidate.prop
             player, game, team = (p.league, p.player_id), (p.league, p.game_id), (p.league, p.team)
-            if player in players or game in games or p.prop_id in prop_ids:
+            if player in players or p.prop_id in prop_ids:
+                continue
+            repeats = games.count(game)
+            if repeats >= (2 if joint else 1):
+                continue
+            if repeats and not all(joint.known(candidate, other) for other in picks
+                                   if (other.prop.league, other.prop.game_id) == game):
                 continue
             if any(abs(correlations.get(frozenset((p.prop_id, other.prop.prop_id)), 0)) > max_correlation
                    for other in picks):
                 continue
             search(index + 1, picks + [candidate], product * candidate.probability,
-                   players | {player}, games | {game}, teams | {team}, prop_ids | {p.prop_id})
+                   players | {player}, games + (game,), teams | {team}, prop_ids | {p.prop_id})
 
     entries, player_exposure, game_exposure = [], Counter(), Counter()
     while len(entries) < count:
-        search(0, [], 1.0, set(), set(), set(), set())
+        search(0, [], 1.0, set(), (), set(), set())
         if not heap:
             break
         for score, penalty, _, picks, product in sorted(heap, reverse=True):
+            if joint and shares_game(picks):
+                product = joint.distribution(picks).get((size, 0), 0.0)
             entries.append(Entry(picks, product, score if payouts else None, -penalty,
                                  payouts.name if payouts else None, stressed_return(picks), probability_haircut))
             selected_combinations.add(frozenset(p.prop.prop_id for p in picks))
